@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Tuple, Union
 
 from cyberspace_cli import cloud_jobs
+from cyberspace_cli.bolt11 import InvoiceRefused, check_invoice, whole_sats_msats
 from cyberspace_cli.cloud_verify import (
     HOP_PROOF_VERSION,
     CloudHop,
@@ -41,6 +42,16 @@ from cyberspace_core.movement import MAX_VERIFY_HEIGHT, find_lca_height
 
 class CloudDeclined(Exception):
     """The user (or the budget rule) said no. Nothing was submitted."""
+
+
+class CloudInvoiceRefused(CloudError):
+    """HOSAKA's invoice failed the local check (no amount, more than approved,
+    more than stated, or expired). It was not shown; nothing was paid.
+    `reason` is bolt11.InvoiceRefused's reason."""
+
+    def __init__(self, message: str, reason: str, detail=None):
+        super().__init__(message, detail=detail)
+        self.reason = reason
 
 
 class CloudVerificationFailed(Exception):
@@ -128,10 +139,37 @@ def _approve(q: Quote, opts: CloudOptions, confirm: Confirm, echo: Echo) -> None
         raise CloudDeclined("declined")
 
 
-def _show_invoice(dep: Dict, echo: Echo) -> None:
+def approved_invoice_msats(cost_msats: int) -> int:
+    """The most an invoice for an approved cost may ask: the cost rounded up to
+    a whole satoshi (the figure the user approved), and at least 1 sat, since a
+    Lightning node cannot invoice for less."""
+    return max(1000, whole_sats_msats(int(cost_msats)))
+
+
+def checked_invoice(dep: Dict, max_msats: int, now: Optional[float] = None):
+    """Decode the deposit's invoice and refuse it unless it is safe to show
+    (bolt11.check_invoice). The amount shown is always the decoded one."""
+    stated = dep.get("amount_msats")
+    try:
+        return check_invoice(
+            dep.get("bolt11") or "",
+            max_msats,
+            stated_msats=int(stated) if stated is not None else None,
+            now=now,
+        )
+    except InvoiceRefused as e:
+        raise CloudInvoiceRefused(f"refused HOSAKA's invoice: {e}; nothing was paid", e.reason, detail=dep) from None
+    except (TypeError, ValueError) as e:
+        raise CloudInvoiceRefused(f"refused HOSAKA's invoice: unreadable amount ({e}); nothing was paid", "unreadable", detail=dep) from None
+
+
+def _show_invoice(dep: Dict, echo: Echo, max_msats: int):
+    """Check the invoice (checked_invoice), then show it with its decoded amount.
+    Returns the decoded invoice."""
+    inv = checked_invoice(dep, max_msats)
     bolt11 = dep["bolt11"]
-    sats = (int(dep["amount_msats"]) + 999) // 1000
-    echo(f"Pay {sats} sats to fund this job (invoice expires in {max(0, int(dep['expires_at'] - time.time()))} s):")
+    sats = (inv.amount_msats + 999) // 1000
+    echo(f"Pay {sats} sats to fund this job (invoice expires in {max(0, int(inv.expires_at - time.time()))} s):")
     try:
         import qrcode  # optional extra: pip install cyberspace-cli[cloud]
 
@@ -147,6 +185,7 @@ def _show_invoice(dep: Dict, echo: Echo) -> None:
         pass
     echo(bolt11)
     echo(f"lightning:{bolt11}")
+    return inv
 
 
 def run_cloud_move(
@@ -210,6 +249,7 @@ def run_cloud_move(
         "v1": v1, "v2": v2,
         "previous_event_id": previous_event_id,
         "cost_msats": job.get("cost_msats"),
+        "approved_msats": q.cost_msats,
         "api_url": opts.api_url,
         "state": "awaiting_payment" if job.get("payment_required") else "computing",
         "deposit_id": (job.get("deposit") or {}).get("deposit_id"),
@@ -221,7 +261,16 @@ def run_cloud_move(
     try:
         if job.get("payment_required"):
             dep = job["deposit"]
-            _show_invoice(dep, echo)
+            pay_by = int(dep["expires_at"])
+            if dep.get("status") == "settled":
+                echo("The job's invoice is already paid.")
+            else:
+                try:
+                    inv = _show_invoice(dep, echo, approved_invoice_msats(q.cost_msats))
+                except CloudInvoiceRefused as e:
+                    cloud_jobs.update(job["id"], state="invoice_refused", reason=str(e))
+                    raise
+                pay_by = min(pay_by, inv.expires_at)
             last = [0.0]
 
             def tick(remaining: int) -> None:
@@ -229,7 +278,7 @@ def run_cloud_move(
                     last[0] = time.time()
                     echo(f"  waiting for payment... {remaining} s left on the invoice")
 
-            wait_for_settlement(client, dep["deposit_id"], int(dep["expires_at"]), on_tick=tick, interval=opts.claim_interval, sleep=sleep)
+            wait_for_settlement(client, dep["deposit_id"], pay_by, on_tick=tick, interval=opts.claim_interval, sleep=sleep)
             echo("Paid. Starting the job.")
             started = client.start_job(job["id"])
             if started.get("payment_required"):
