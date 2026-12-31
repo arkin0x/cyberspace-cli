@@ -53,6 +53,17 @@ class CloudJobFailed(CloudError):
     """The server could not compute the proof. The charge was refunded."""
 
 
+class CloudPriceAboveApproved(CloudError):
+    """HOSAKA's price is above max_cost_msats (409 price_above_approved). Nothing was made or charged.
+
+    `cost_msats` is its price now, or None when it named none.
+    """
+
+    def __init__(self, message: str, status: int = 0, detail: Any = None, cost_msats: Optional[int] = None):
+        super().__init__(message, status, detail)
+        self.cost_msats = cost_msats
+
+
 @dataclass
 class Limits:
     max_hop_height: int
@@ -194,6 +205,10 @@ class HosakaClient:
         message = f"HOSAKA {status}: {message}"
         if code in ("height_exceeds_hosaka_cap", "height_exceeds_sidestep_cap"):
             return CloudHeightExceeded(message, status, detail)
+        if status == 409 and code == "price_above_approved":
+            cost = detail.get("cost_msats") if isinstance(detail, dict) else None
+            ok = isinstance(cost, int) and not isinstance(cost, bool) and cost >= 0
+            return CloudPriceAboveApproved(message, status, detail, cost if ok else None)
         if status == 429:
             return CloudBusy(message, status, detail)
         if status == 503 or code == "payments_unavailable":
@@ -210,11 +225,20 @@ class HosakaClient:
 
     # -- signed routes -----------------------------------------------------
 
-    def submit(self, action: str, v1: Dict[str, int], v2: Dict[str, int], previous_event_id: str) -> Dict[str, Any]:
+    def submit(
+        self, action: str, v1: Dict[str, int], v2: Dict[str, int], previous_event_id: str,
+        max_cost_msats: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Submit a hop or sidestep. `max_cost_msats` is the approved price: a HOSAKA that reads it answers 409
+        price_above_approved (CloudPriceAboveApproved) instead of charging more; one that does not ignores it.
+        It is not part of the idempotency key: the same move at another approved price is the same job."""
         if action not in ("hop", "sidestep"):
             raise ValueError("action must be hop or sidestep")
+        body: Dict[str, Any] = {"v1": v1, "v2": v2, "previous_event_id": previous_event_id}
+        if max_cost_msats is not None:
+            body["max_cost_msats"] = int(max_cost_msats)
         return self._request(
-            "POST", f"/api/v1/{action}", {"v1": v1, "v2": v2, "previous_event_id": previous_event_id}, auth=True,
+            "POST", f"/api/v1/{action}", body, auth=True,
             headers={"Idempotency-Key": idempotency_key(action, v1, v2, previous_event_id)},
         )
 
