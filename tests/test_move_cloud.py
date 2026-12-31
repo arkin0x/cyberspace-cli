@@ -29,6 +29,8 @@ except Exception:  # pragma: no cover
 
 from typer.testing import CliRunner
 
+from bolt11_synth import make_invoice
+
 from cyberspace_cli import chains, cloud_jobs
 from cyberspace_cli.cli import app
 from cyberspace_cli.config import CyberspaceConfig, save_config
@@ -43,16 +45,23 @@ PUBKEY_HEX = pubkey_hex_from_privkey(bytes.fromhex(PRIVKEY_HEX))
 
 
 class FakeWallet:
+    """Issues synthetic BOLT11 invoices (bolt11_synth). `bolt11_amount` and
+    `bolt11_age` let a test make the invoice lie about its amount or be
+    stale, while the server still records the honest amount and expiry."""
+
     def __init__(self):
         self.invoices = {}
         self.settled = {}
         self.calls = 0
+        self.bolt11_amount = lambda amount_msats: amount_msats
+        self.bolt11_age = 0
 
     async def make_invoice(self, amount_msats, description, expiry_seconds):
         self.calls += 1
         ph = hashlib.sha256(f"{self.calls}:{description}".encode()).hexdigest()
         now = int(time.time())
-        inv = Invoice(bolt11=f"lnbc-fake-{self.calls}", payment_hash=ph, amount_msats=amount_msats, created_at=now, expires_at=now + expiry_seconds)
+        bolt11 = make_invoice(self.bolt11_amount(amount_msats), now - self.bolt11_age, expiry_seconds)
+        inv = Invoice(bolt11=bolt11, payment_hash=ph, amount_msats=amount_msats, created_at=now, expires_at=now + expiry_seconds)
         self.invoices[ph] = inv
         return inv
 
@@ -92,6 +101,18 @@ class LocalHosaka:
         hop.MAX_HOSAKA_HEIGHT = max_hop_height
         hop._hop_queue = None
         set_mailbox(LocalMailbox())
+        # hosaka-api prices at a CoinGecko BTC rate; answer it here so the
+        # local server never leaves the machine (conftest.py network guard).
+        try:
+            import hosaka_api.price_cache_core as price_cache_core
+
+            async def _fixed_rate():
+                return 100_000.0
+
+            self._real_fetch = price_cache_core.fetch_btc_price_from_coingecko
+            price_cache_core.fetch_btc_price_from_coingecko = _fixed_rate
+        except (ImportError, AttributeError):
+            self._real_fetch = None
         self.wallet = FakeWallet()
         set_wallet(self.wallet)
 
@@ -117,6 +138,10 @@ class LocalHosaka:
         self.server.should_exit = True
         self.thread.join(timeout=5)
         set_wallet(None)
+        if self._real_fetch is not None:
+            import hosaka_api.price_cache_core as price_cache_core
+
+            price_cache_core.fetch_btc_price_from_coingecko = self._real_fetch
         os.environ.pop("HOSAKA_LOCAL_COMPUTE", None)
 
 
@@ -201,10 +226,75 @@ class TestMoveCloud(unittest.TestCase):
         r = self.runner.invoke(app, ["move", "--to", f"{x2},{y},{z}", "--cloud-yes"], env={"CYBERSPACE_HOME": self._td.name})
         t.join(timeout=30)
         self.assertEqual(r.exit_code, 0, r.output)
-        self.assertIn("lnbc-fake-1", r.output)          # the invoice was shown
+        inv = next(iter(self.api.wallet.invoices.values()))
+        self.assertIn(inv.bolt11, r.output)             # the invoice was shown
+        self.assertIn(f"Pay {(inv.amount_msats + 999) // 1000} sats", r.output)
         self.assertIn("Paid. Starting the job.", r.output)
         ev = chains.read_events(label)[-1]
         self.assertEqual(verify_hop_event(ev), [])
+
+    def _unfunded_move_with_bad_invoice(self):
+        x, y, z = 4096, 77, 77
+        label, genesis = _setup_cli(self._td.name, x, y, z, self.api.url, max_lca=8)
+        r = self.runner.invoke(app, ["move", "--to", f"{x + (1 << 10)},{y},{z}", "--cloud-yes"], env={"CYBERSPACE_HOME": self._td.name})
+        self.assertEqual(r.exit_code, 2, r.output)
+        out = r.output + str(r.stderr_bytes or b"")
+        self.assertIn("refused HOSAKA's invoice", out)
+        for inv in self.api.wallet.invoices.values():
+            self.assertNotIn(inv.bolt11, out)           # never shown
+        self.assertNotIn("Pay ", r.output)
+        self.assertEqual(len(chains.read_events(label)), 1)
+        rec = cloud_jobs.all_jobs()
+        self.assertEqual([j["state"] for j in rec], ["invoice_refused"])
+        return out
+
+    def test_invoice_for_more_than_quoted_is_refused(self):
+        self.api = LocalHosaka(self._td.name)
+        self.api.wallet.bolt11_amount = lambda amount_msats: amount_msats * 10_000
+        out = self._unfunded_move_with_bad_invoice()
+        self.assertIn("more than the approved", out)
+
+    def test_amountless_invoice_is_refused(self):
+        self.api = LocalHosaka(self._td.name)
+        self.api.wallet.bolt11_amount = lambda amount_msats: None
+        out = self._unfunded_move_with_bad_invoice()
+        self.assertIn("names no amount", out)
+
+    def test_expired_invoice_is_refused(self):
+        self.api = LocalHosaka(self._td.name)
+        self.api.wallet.bolt11_age = 7200
+        out = self._unfunded_move_with_bad_invoice()
+        self.assertIn("expired", out)
+
+    def test_deposit_shows_the_decoded_amount(self):
+        self.api = LocalHosaka(self._td.name)
+        _setup_cli(self._td.name, 1, 2, 3, self.api.url)
+        r = self.runner.invoke(app, ["cloud", "deposit", "21", "--no-wait"], env={"CYBERSPACE_HOME": self._td.name})
+        self.assertEqual(r.exit_code, 0, r.output)
+        inv = next(iter(self.api.wallet.invoices.values()))
+        self.assertIn(inv.bolt11, r.output)
+        self.assertIn("for 21 sats", r.output)
+
+    def test_deposit_invoice_for_more_than_asked_is_refused(self):
+        self.api = LocalHosaka(self._td.name)
+        self.api.wallet.bolt11_amount = lambda amount_msats: amount_msats + 1000
+        _setup_cli(self._td.name, 1, 2, 3, self.api.url)
+        r = self.runner.invoke(app, ["cloud", "deposit", "21", "--no-wait"], env={"CYBERSPACE_HOME": self._td.name})
+        self.assertEqual(r.exit_code, 2, r.output)
+        out = r.output + str(r.stderr_bytes or b"")
+        self.assertIn("refused HOSAKA's invoice", out)
+        self.assertNotIn(next(iter(self.api.wallet.invoices.values())).bolt11, out)
+
+    def test_resume_refuses_a_recorded_invoice_above_the_approved_amount(self):
+        self.api = LocalHosaka(self._td.name)
+        self.api.wallet.bolt11_amount = lambda amount_msats: amount_msats * 10_000
+        self._unfunded_move_with_bad_invoice()
+        job_id = cloud_jobs.all_jobs()[0]["job_id"]
+        r = self.runner.invoke(app, ["cloud", "resume", job_id], env={"CYBERSPACE_HOME": self._td.name})
+        self.assertEqual(r.exit_code, 2, r.output)
+        out = r.output + str(r.stderr_bytes or b"")
+        self.assertIn("more than the approved", out)
+        self.assertNotIn(next(iter(self.api.wallet.invoices.values())).bolt11, out)
 
     def test_toward_crosses_a_tall_wall_with_a_cloud_sidestep(self):
         # Server hop cap 10: the h=14 boundary needs a sidestep, landing 1 gibson past the wall.

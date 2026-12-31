@@ -13,7 +13,16 @@ from typing import Optional
 import typer
 
 from cyberspace_cli import chains, cloud_jobs
-from cyberspace_cli.cloud_move import CloudOptions, CloudVerificationFailed, finish_cloud_job, format_quote, decide_action
+from cyberspace_cli.cloud_move import (
+    CloudInvoiceRefused,
+    CloudOptions,
+    CloudVerificationFailed,
+    approved_invoice_msats,
+    checked_invoice,
+    decide_action,
+    finish_cloud_job,
+    format_quote,
+)
 from cyberspace_cli.cloud_verify import CloudHop, CloudSidestep
 from cyberspace_cli.config import CLOUD_MODES, load_config, save_config
 from cyberspace_cli.hosaka import CloudError, CloudJobFailed, HosakaClient, coord, wait_for_job, wait_for_settlement
@@ -147,14 +156,18 @@ def cloud_deposit(
         dep = client.deposit(sats * 1000)
     except CloudError as e:
         _fail(e)
-    typer.echo(f"deposit {dep['deposit_id']} for {sats} sats, expires at {dep['expires_at']}")
+    try:
+        inv = checked_invoice(dep, sats * 1000)
+    except CloudInvoiceRefused as e:
+        _fail(e)
+    typer.echo(f"deposit {dep['deposit_id']} for {(inv.amount_msats + 999) // 1000} sats, expires at {inv.expires_at}")
     typer.echo(dep["bolt11"])
     typer.echo(f"lightning:{dep['bolt11']}")
     if not wait:
         typer.echo(f"Claim it after paying with: cyberspace cloud claim {dep['deposit_id']}")
         return
     try:
-        settled = wait_for_settlement(client, dep["deposit_id"], int(dep["expires_at"]))
+        settled = wait_for_settlement(client, dep["deposit_id"], min(int(dep["expires_at"]), inv.expires_at))
     except CloudError as e:
         _fail(e)
     typer.echo(f"settled: {settled.get('settled_msats')} msats; balance now {settled.get('balance_msats')} msats")
@@ -238,9 +251,24 @@ def cloud_resume(job_id: str, api_url: Optional[str] = typer.Option(None, "--api
         job = client.get_job(job_id, rec.get("poll_token"))
         if job.get("status") == "pending":
             if rec.get("deposit_id"):
-                typer.echo("Waiting for the invoice to be paid...")
-                typer.echo(rec.get("bolt11", ""))
-                wait_for_settlement(client, rec["deposit_id"], int(rec.get("expires_at") or 0) or int(time.time()) + 3600)
+                expires_at = int(rec.get("expires_at") or 0) or int(time.time()) + 3600
+                approved = rec.get("approved_msats", rec.get("cost_msats"))
+                try:
+                    if approved is None:
+                        raise CloudInvoiceRefused(
+                            "refused HOSAKA's invoice: no approved amount is recorded for this job; nothing was paid", "no_approved"
+                        )
+                    inv = checked_invoice({"bolt11": rec.get("bolt11")}, approved_invoice_msats(approved))
+                except CloudInvoiceRefused as e:
+                    if e.reason != "expired":
+                        _fail(e)
+                    # Expired: never show it, but ask once whether it was paid in time.
+                    typer.echo("The job's invoice has expired; checking whether it was paid in time...")
+                else:
+                    typer.echo(f"Waiting for the invoice to be paid ({(inv.amount_msats + 999) // 1000} sats)...")
+                    typer.echo(rec.get("bolt11", ""))
+                    expires_at = min(expires_at, inv.expires_at)
+                wait_for_settlement(client, rec["deposit_id"], expires_at)
             started = client.start_job(job_id)
             if started.get("payment_required"):
                 typer.echo("Balance still short; top up with `cyberspace cloud deposit`.", err=True)
