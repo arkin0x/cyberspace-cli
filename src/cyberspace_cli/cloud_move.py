@@ -30,6 +30,7 @@ from cyberspace_cli.cloud_verify import (
 from cyberspace_cli.hosaka import (
     CloudError,
     CloudHeightExceeded,
+    CloudPriceAboveApproved,
     HosakaClient,
     Limits,
     Quote,
@@ -163,6 +164,42 @@ def checked_invoice(dep: Dict, max_msats: int, now: Optional[float] = None):
         raise CloudInvoiceRefused(f"refused HOSAKA's invoice: unreadable amount ({e}); nothing was paid", "unreadable", detail=dep) from None
 
 
+# How many times a price that moved above the approved one is asked about again before giving up.
+MAX_REPRICES = 2
+
+
+def approved_cap_msats(approved_msats: int) -> int:
+    """What an approval of `approved_msats` lets HOSAKA charge: whole sats, rounded up, as the price was shown."""
+    return -(-max(0, int(approved_msats)) // 1000) * 1000
+
+
+def over_approved(job: Dict, approved_msats: int) -> Optional[int]:
+    """HOSAKA's price on a submit answer when it is above the approval (its cost, or the invoice it carries), else None."""
+    cap = approved_cap_msats(approved_msats)
+    cost = job.get("cost_msats")
+    cost = cost if isinstance(cost, int) and not isinstance(cost, bool) else None
+    if cost is not None and approved_cap_msats(cost) > cap:
+        return cost
+    if job.get("payment_required"):
+        amount = (job.get("deposit") or {}).get("amount_msats")
+        if isinstance(amount, int) and not isinstance(amount, bool) and amount > cap:
+            return max(cost or 0, amount)
+    return None
+
+
+def _approve_repriced(asked_msats: int, action: str, was_msats: int, opts: CloudOptions, confirm: Confirm, echo: Echo) -> None:
+    """A fresh yes for a price that went above the approved one. Never automatic: not the budget, not --cloud-yes."""
+    sats = (asked_msats + 999) // 1000
+    was = (was_msats + 999) // 1000
+    if opts.max_sats is not None and sats > opts.max_sats:
+        raise CloudDeclined(f"HOSAKA now asks {sats} sats, above --cloud-max-sats {opts.max_sats}; nothing was paid")
+    echo(f"HOSAKA now asks {sats} sats for this cloud {action}, more than the {was} sats approved. Nothing was paid at the new price.")
+    if not sys.stdin.isatty():
+        raise CloudDeclined(f"HOSAKA now asks {sats} sats, more than the {was} sats approved; run it again to approve the new price")
+    if not confirm(f"Pay {sats} sats for this cloud {action}?"):
+        raise CloudDeclined("declined")
+
+
 def _show_invoice(dep: Dict, echo: Echo, max_msats: int):
     """Check the invoice (checked_invoice), then show it with its decoded amount.
     Returns the decoded invoice."""
@@ -240,7 +277,30 @@ def run_cloud_move(
     echo(format_quote(q, action, (x2, y2, z2, plane2)))
     _approve(q, opts, confirm, echo)
 
-    job = client.submit(action, v1, v2, previous_event_id)
+    # The approved price goes with the order as max_cost_msats, and the answer is held to it: an invoice above it is
+    # never shown, and the new price is asked about again (never auto-approved).
+    approved = int(q.cost_msats)
+    for attempt in range(MAX_REPRICES + 1):
+        try:
+            job = client.submit(action, v1, v2, previous_event_id, max_cost_msats=approved_cap_msats(approved))
+        except CloudPriceAboveApproved as e:
+            asked: Optional[int] = e.cost_msats
+        else:
+            asked = over_approved(job, approved)
+            if asked is None:
+                break
+            if not job.get("payment_required"):
+                # Taken from the balance already, by a HOSAKA that ignores max_cost_msats: the job is paid for, so it goes on.
+                echo(f"Warning: HOSAKA charged {(asked + 999) // 1000} sats from your balance, more than the {(approved + 999) // 1000} sats approved.")
+                break
+        if attempt == MAX_REPRICES:
+            raise CloudDeclined("HOSAKA's price kept moving above the approved one; nothing more was paid")
+        q = client.quote(action, v1, v2)
+        if not q.within_cap or q.cost_msats is None:
+            raise CloudHeightExceeded(q.hint or "over the cap", detail=q.__dict__)
+        fresh = max(int(q.cost_msats), asked or 0)
+        _approve_repriced(fresh, action, approved, opts, confirm, echo)
+        approved = fresh
     record = cloud_jobs.record({
         "job_id": job["id"],
         "poll_token": job.get("poll_token"),
@@ -249,7 +309,7 @@ def run_cloud_move(
         "v1": v1, "v2": v2,
         "previous_event_id": previous_event_id,
         "cost_msats": job.get("cost_msats"),
-        "approved_msats": q.cost_msats,
+        "approved_msats": approved,
         "api_url": opts.api_url,
         "state": "awaiting_payment" if job.get("payment_required") else "computing",
         "deposit_id": (job.get("deposit") or {}).get("deposit_id"),
@@ -266,7 +326,10 @@ def run_cloud_move(
                 echo("The job's invoice is already paid.")
             else:
                 try:
-                    inv = _show_invoice(dep, echo, approved_invoice_msats(q.cost_msats))
+                    # Never more than the job's price, nor than the approval (nothing of it is paid yet).
+                    cost = job.get("cost_msats")
+                    priced = cost if isinstance(cost, int) and not isinstance(cost, bool) else approved
+                    inv = _show_invoice(dep, echo, min(approved_invoice_msats(priced), approved_cap_msats(approved)))
                 except CloudInvoiceRefused as e:
                     cloud_jobs.update(job["id"], state="invoice_refused", reason=str(e))
                     raise
